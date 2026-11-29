@@ -12,6 +12,7 @@ import {
   BUS_LINE_COLOR,
   SUBWAY_LINES,
   TIMETABLE_REVISIONS,
+  findArrivalOptions,
   findArrivalRouteResults,
   findDepartureOptions,
   findDepartureRouteResults,
@@ -30,9 +31,11 @@ import {
   preloadOfflineTimetables,
 } from "@/lib/subway/network";
 import type { LineId, RoutePreference, ServiceDayType, SubwayLine, TimedRoute } from "@/lib/subway/types";
-import type { DepartureOption } from "@/lib/subway/network";
+import type { ArrivalOption, DepartureOption } from "@/lib/subway/network";
 import { loadSearchHistory, mergeSearchHistory, saveSearchHistory, type SearchHistoryEntry } from "@/lib/subway/search-history";
 import { addFavorite, favoriteId, isFavorite, loadFavorites, removeFavorite, saveFavorites, type FavoriteRoute } from "@/lib/subway/favorites";
+import { buildSearchQuery, parseSearchQuery } from "@/lib/search-url";
+import { findNearestStation } from "@/lib/nearest-station";
 import { ThemePreferenceProvider, useTheme } from "@/lib/theme-context";
 
 type StationField = "origin" | "destination";
@@ -302,6 +305,8 @@ function ResultPanel({
   onToggleDetails,
   departureOptions,
   onSelectLaterDeparture,
+  arrivalOptions,
+  onSelectEarlierArrival,
 }: {
   route: TimedRoute;
   routeOptions: RouteOptions;
@@ -314,6 +319,8 @@ function ResultPanel({
   onToggleDetails: () => void;
   departureOptions: DepartureOption[] | null;
   onSelectLaterDeparture: (departureMinutes: number) => void;
+  arrivalOptions: ArrivalOption[] | null;
+  onSelectEarlierArrival: (arrivalMinutes: number) => void;
 }) {
   const styles = useAppStyles();
   const colors = useAppColors();
@@ -446,6 +453,29 @@ function ResultPanel({
         })}
       </View>
 
+      {arrivalOptions && arrivalOptions.length > 1 ? (
+        <View style={styles.laterSection}>
+          <Text style={styles.laterTitle}>もっと早く着く便</Text>
+          {arrivalOptions.slice(1).map((option) => (
+            <MicroPressable
+              key={option.route.arrivalMinutes}
+              style={[styles.laterRow, styles.glassPanel]}
+              onPress={() => onSelectEarlierArrival(option.route.arrivalMinutes)}
+              accessibilityRole="button"
+              accessibilityLabel={`${formatMinutes(option.route.actualDepartureMinutes)}発、${formatMinutes(option.route.arrivalMinutes)}着の便で検索`}
+            >
+              <Text style={styles.laterTime}>{formatMinutes(option.route.actualDepartureMinutes)}</Text>
+              <Ionicons name="arrow-forward" size={14} color={colors.navy} />
+              <Text style={styles.laterTime}>{formatMinutes(option.route.arrivalMinutes)}</Text>
+              <Text style={styles.laterMeta}>{option.route.totalMinutes}分 · {option.route.transferCount === 0 ? "乗換なし" : `乗換${option.route.transferCount}回`} · {option.route.fare}円</Text>
+              {option.isFirstTrain ? (
+                <View style={styles.firstTrainBadge}><Text style={styles.firstTrainBadgeText}>始発</Text></View>
+              ) : null}
+            </MicroPressable>
+          ))}
+        </View>
+      ) : null}
+
       {departureOptions && departureOptions.length > 1 ? (
         <View style={styles.laterSection}>
           <Text style={styles.laterTitle}>この後の便</Text>
@@ -554,6 +584,11 @@ function HomeScreenInner() {
   const [favorites, setFavorites] = useState<FavoriteRoute[]>([]);
   const [favoritesLoaded, setFavoritesLoaded] = useState(false);
   const [departureOptionsMap, setDepartureOptionsMap] = useState<Record<RoutePreference, DepartureOption[]> | null>(null);
+  const [arrivalOptionsMap, setArrivalOptionsMap] = useState<Record<RoutePreference, ArrivalOption[]> | null>(null);
+  const [lastSearch, setLastSearch] = useState<SearchOverrides | null>(null);
+  const [shareFeedback, setShareFeedback] = useState("");
+  const [isLocating, setIsLocating] = useState(false);
+  const [nearestFeedback, setNearestFeedback] = useState("");
   const [hydrated, setHydrated] = useState(false);
   const [error, setError] = useState("");
   const [isSearching, setIsSearching] = useState(false);
@@ -619,6 +654,25 @@ function HomeScreenInner() {
   useEffect(() => {
     setHydrated(true);
   }, []);
+
+  // 共有リンク（URLクエリ付き）で開かれたら、検索条件を復元してそのまま検索する。
+  const urlRestoredRef = useRef(false);
+  useEffect(() => {
+    if (!hydrated || urlRestoredRef.current || Platform.OS !== "web" || typeof window === "undefined") return;
+    urlRestoredRef.current = true;
+    const parsed = parseSearchQuery(window.location.search);
+    if (!parsed) return;
+    const restoredDayMode = parsed.dayMode as DayMode;
+    setOrigin(parsed.origin);
+    setDestination(parsed.destination);
+    setDateText(parsed.dateText);
+    setTimeText(parsed.timeText);
+    setDayMode(restoredDayMode);
+    setTimeMode(parsed.timeMode);
+    void executeSearch({ origin: parsed.origin, destination: parsed.destination, dateText: parsed.dateText, timeText: parsed.timeText, dayMode: restoredDayMode, timeMode: parsed.timeMode });
+    // executeSearch は再レンダリングごとに作り直されるが、復元は初回マウント時の一度きりでよい。
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hydrated]);
 
   // 初回表示を邪魔しないよう、アイドル時間に時刻表本体を先読みしておく。
   // これにより「開いた直後に通信できなくなった」場合でも検索が失敗しない。
@@ -686,6 +740,40 @@ function HomeScreenInner() {
     }, 150);
   }
 
+  // 現在地に最も近い駅（地下鉄・名鉄）を探して出発駅にセットする。位置情報は端末内だけで使い、外部へ送らない。
+  function useNearestStationAsOrigin() {
+    if (Platform.OS !== "web" || typeof navigator === "undefined" || !("geolocation" in navigator)) {
+      setError("この端末では位置情報を利用できません。");
+      return;
+    }
+    setIsLocating(true);
+    setNearestFeedback("");
+    setError("");
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        setIsLocating(false);
+        const nearest = findNearestStation(position.coords.latitude, position.coords.longitude);
+        if (!nearest) {
+          setError("最寄り駅が見つかりませんでした。");
+          return;
+        }
+        setOrigin(nearest.station);
+        setRouteOptions(null);
+        setTransferAlternatives([]);
+        setDepartureOptionsMap(null);
+        setArrivalOptionsMap(null);
+        setShowDetails(false);
+        const distance = nearest.distanceMeters < 1000 ? `約${Math.round(nearest.distanceMeters)}m` : `約${(nearest.distanceMeters / 1000).toFixed(1)}km`;
+        setNearestFeedback(`最寄り駅 ${nearest.station}（${distance}）を出発駅に設定しました`);
+      },
+      () => {
+        setIsLocating(false);
+        setError("位置情報を取得できませんでした。ブラウザの許可設定を確認してください。");
+      },
+      { timeout: 10000, maximumAge: 60000 },
+    );
+  }
+
   function swapStations() {
     hapticLight();
     setOrigin(destination);
@@ -705,6 +793,7 @@ function HomeScreenInner() {
     setRouteOptions(null);
     setTransferAlternatives([]);
     setDepartureOptionsMap(null);
+    setArrivalOptionsMap(null);
     setShowDetails(false);
     setError("");
   }
@@ -842,6 +931,7 @@ function HomeScreenInner() {
     setRouteOptions(null);
     setTransferAlternatives([]);
     setDepartureOptionsMap(null);
+    setArrivalOptionsMap(null);
     setAlternativeIndex(0);
     setShowDetails(false);
     if (!searchOrigin || !searchDestination) {
@@ -881,6 +971,12 @@ function HomeScreenInner() {
       setRoutePreference(nextOptions.fastest ? "fastest" : "fewestTransfers");
       setTransferAlternatives(nextAlternatives);
       setAlternativeIndex(0);
+      // 共有・ブックマーク用に、実行した検索条件をURLへ反映しておく。
+      const executedSearch: SearchOverrides = { origin: searchOrigin, destination: searchDestination, dateText: searchDateText, timeText: searchTimeText, dayMode: searchDayMode, timeMode: searchTimeMode };
+      setLastSearch(executedSearch);
+      if (Platform.OS === "web" && typeof window !== "undefined") {
+        window.history.replaceState(null, "", `${window.location.pathname}?${buildSearchQuery(executedSearch)}`);
+      }
       if (searchTimeMode === "departure") {
         // 「この後の便」と終電表示のため、両基準ぶんの後続候補も求める。失敗しても検索結果自体は出す。
         try {
@@ -891,6 +987,18 @@ function HomeScreenInner() {
           setDepartureOptionsMap({ fastest: fastestOptions, fewestTransfers: fewestOptions });
         } catch {
           setDepartureOptionsMap(null);
+        }
+      }
+      if (searchTimeMode === "arrival") {
+        // 「もっと早く着く便」のため、両基準ぶんの到着候補も求める。失敗しても検索結果自体は出す。
+        try {
+          const [fastestOptions, fewestOptions] = await Promise.all([
+            nextOptions.fastest ? findArrivalOptions({ origin: searchOrigin, destination: searchDestination, arrivalByMinutes: timeMinutes, dayType: searchDayType, preference: "fastest", count: 3 }) : Promise.resolve([]),
+            nextOptions.fewestTransfers ? findArrivalOptions({ origin: searchOrigin, destination: searchDestination, arrivalByMinutes: timeMinutes, dayType: searchDayType, preference: "fewestTransfers", count: 3 }) : Promise.resolve([]),
+          ]);
+          setArrivalOptionsMap({ fastest: fastestOptions, fewestTransfers: fewestOptions });
+        } catch {
+          setArrivalOptionsMap(null);
         }
       }
       const historyEntry: SearchHistoryEntry = {
@@ -922,6 +1030,37 @@ function HomeScreenInner() {
     setTimeText(nextTimeText);
     setTimeMode("departure");
     void executeSearch({ origin, destination, dateText, timeText: nextTimeText, dayMode, timeMode: "departure" });
+  }
+
+  // 「もっと早く着く便」の行を選んだら、その到着時刻を締切にして検索し直す。
+  function searchEarlierArrival(arrivalMinutes: number) {
+    const normalized = ((arrivalMinutes % 1440) + 1440) % 1440;
+    const nextTimeText = `${String(Math.floor(normalized / 60)).padStart(2, "0")}:${String(normalized % 60).padStart(2, "0")}`;
+    setTimeText(nextTimeText);
+    setTimeMode("arrival");
+    void executeSearch({ origin, destination, dateText, timeText: nextTimeText, dayMode, timeMode: "arrival" });
+  }
+
+  // 直近の検索条件へのリンクを共有する（OSの共有シート優先、無ければクリップボードへコピー）。
+  async function shareCurrentSearch() {
+    if (!lastSearch || Platform.OS !== "web" || typeof window === "undefined") return;
+    const url = `${window.location.origin}${window.location.pathname}?${buildSearchQuery(lastSearch)}`;
+    if (typeof navigator !== "undefined" && "share" in navigator) {
+      try {
+        await navigator.share({ title: "なごや乗換案内", url });
+        return;
+      } catch (shareError) {
+        // 共有シートを閉じただけの場合は何もしない。
+        if (shareError instanceof Error && shareError.name === "AbortError") return;
+      }
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+      setShareFeedback("リンクをコピーしました");
+    } catch {
+      setShareFeedback("コピーできませんでした");
+    }
+    window.setTimeout(() => setShareFeedback(""), 2500);
   }
 
   return (
@@ -995,7 +1134,21 @@ function HomeScreenInner() {
               <Ionicons name={currentIsFavorite ? "star" : "star-outline"} size={15} color={!origin || !destination ? colors.lightMuted : currentIsFavorite ? colors.amber : colors.muted} />
               <Text style={[styles.favoriteButtonText, (!origin || !destination) && styles.favoriteButtonTextDisabled]}>{currentIsFavorite ? "お気に入り済み" : "お気に入りに追加"}</Text>
             </MicroPressable>
+            {Platform.OS === "web" ? (
+              <MicroPressable
+                style={styles.nearestButton}
+                onPress={useNearestStationAsOrigin}
+                disabled={isLocating}
+                accessibilityRole="button"
+                accessibilityState={{ busy: isLocating }}
+                accessibilityLabel="現在地から最寄り駅を出発駅に設定"
+              >
+                <Ionicons name="locate-outline" size={15} color={colors.muted} />
+                <Text style={styles.favoriteButtonText}>{isLocating ? "現在地を取得中..." : "現在地から最寄り駅"}</Text>
+              </MicroPressable>
+            ) : null}
           </View>
+          {nearestFeedback ? <Text style={styles.nearestFeedbackText}>{nearestFeedback}</Text> : null}
         </View>
 
         <MicroPressable style={[styles.departureRow, styles.glassPanel]} onPress={() => setShowOptions(true)} accessibilityRole="button">
@@ -1028,7 +1181,18 @@ function HomeScreenInner() {
             onToggleDetails={() => { hapticSelection(); setShowDetails((value) => !value); }}
             departureOptions={alternativeIndex === 0 ? (departureOptionsMap?.[routePreference] ?? null) : null}
             onSelectLaterDeparture={searchLaterDeparture}
+            arrivalOptions={alternativeIndex === 0 ? (arrivalOptionsMap?.[routePreference] ?? null) : null}
+            onSelectEarlierArrival={searchEarlierArrival}
           />
+        ) : null}
+
+        {route && routeOptions && lastSearch ? (
+          <View style={styles.shareRow}>
+            <MicroPressable style={[styles.shareButton, styles.glassPanel]} onPress={() => void shareCurrentSearch()} accessibilityRole="button" accessibilityLabel="この検索条件へのリンクを共有">
+              <Ionicons name="share-outline" size={15} color={colors.navy} />
+              <Text style={styles.shareButtonText}>{shareFeedback || "この検索を共有"}</Text>
+            </MicroPressable>
+          </View>
         ) : null}
 
         {favorites.length > 0 && (
@@ -1221,9 +1385,9 @@ function createStyles(C: typeof COLORS) {
   intro: { marginTop: 30, marginBottom: 22 }, introEyebrow: { color: C.teal, fontSize: 13, fontWeight: "800" }, introTitle: { color: C.ink, fontSize: 31, lineHeight: 39, fontWeight: "800", marginTop: 4, letterSpacing: -0.6 }, introHint: { color: C.muted, fontSize: 13, lineHeight: 19, marginTop: 7 },
   glassPanel: { backgroundColor: C.glass, borderColor: "rgba(18,117,187,0.16)", shadowColor: "#1B75BB", shadowOpacity: 0.08, shadowRadius: 12, shadowOffset: { width: 0, height: 4 }, elevation: 2 }, routeCard: { position: "relative", borderWidth: 1, borderColor: C.border, borderRadius: 18, backgroundColor: C.surface, padding: 10 }, routeFields: { gap: 0 }, routeFieldRow: { minHeight: 60, flexDirection: "row", alignItems: "center" }, routeField: { flex: 1, minHeight: 60, flexDirection: "row", alignItems: "center", gap: 11, paddingHorizontal: 7 }, fieldInlineClear: { width: 34, height: 34, marginRight: 4, alignItems: "center", justifyContent: "center", borderRadius: 14, backgroundColor: "rgba(11,91,149,0.06)" }, routeFieldCopy: { flex: 1 }, routeLabel: { color: C.muted, fontSize: 11, fontWeight: "700" }, routeValue: { color: C.ink, fontSize: 17, fontWeight: "800", marginTop: 2 }, routePlaceholder: { color: C.lightMuted, fontWeight: "600" }, marker: { width: 30, height: 30, borderRadius: 15, alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: C.border, overflow: "hidden" }, originMarker: { backgroundColor: C.surface }, destinationMarker: { backgroundColor: C.surface }, markerInnerDot: { position: "absolute", top: 6, left: 6, width: 16, height: 16, borderRadius: 8 }, splitMarker: { borderColor: "transparent" }, markerDiagonalBase: { position: "absolute", top: 0, left: 0, width: 30, height: 30 }, markerDiagonalOverlay: { position: "absolute", top: 0, left: 0, width: 30, height: 30 }, markerIconBadge: { position: "absolute", top: 6, left: 6, width: 16, height: 16, borderRadius: 8, backgroundColor: C.surface, alignItems: "center", justifyContent: "center", borderWidth: 1, borderColor: C.border }, markerBusRing: { width: 36, height: 36, borderRadius: 18, borderWidth: 1.5, borderColor: BUS_LINE_COLOR, alignItems: "center", justifyContent: "center" }, routeConnectorRow: { height: 8, paddingLeft: 21 }, routeConnector: { height: 8, borderLeftWidth: 2, borderLeftColor: "rgba(18,117,187,0.16)" }, swapButton: { position: "absolute", left: 17, top: 59, width: 30, height: 30, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: C.surface, borderWidth: 1, borderColor: "rgba(18,117,187,0.22)" },
   departureRow: { marginTop: 13, minHeight: 58, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 13, borderRadius: 18, backgroundColor: C.surface, borderWidth: 1, borderColor: C.border }, departureIcon: { width: 31, height: 31, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(31,150,210,0.11)", borderWidth: 1, borderColor: "rgba(31,150,210,0.18)" }, departureCopy: { flex: 1 }, departureLabel: { color: C.muted, fontSize: 11, fontWeight: "700" }, departureValue: { color: C.ink, fontSize: 14, fontWeight: "800", marginTop: 2 }, changeText: { color: C.blue, fontSize: 12, fontWeight: "800" }, historyPanel: { marginTop: 13, borderRadius: 16, padding: 10 }, historyHeader: { flexDirection: "row", alignItems: "center", paddingHorizontal: 4, paddingBottom: 6 }, historyTitleWrap: { flexDirection: "row", alignItems: "center", gap: 6 }, historyTitle: { color: C.ink, fontSize: 12, fontWeight: "800" }, historyRow: { minHeight: 48, flexDirection: "row", alignItems: "center", borderTopWidth: 1, borderTopColor: "rgba(18,117,187,0.09)" }, historyEntry: { flex: 1, minHeight: 48, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 4 }, historyRouteIcon: { width: 24, height: 24, alignItems: "center", justifyContent: "center", borderRadius: 10, backgroundColor: "rgba(11,91,149,0.08)" }, historyEntryHighlighted: { backgroundColor: "rgba(11,91,149,0.08)", borderRadius: 12 }, historyCopy: { flex: 1 }, historyRoute: { color: C.ink, fontSize: 13, fontWeight: "700" }, historyArrow: { color: C.teal }, historyMeta: { color: C.muted, fontSize: 10, marginTop: 1 }, historyDelete: { width: 34, height: 34, borderRadius: 14, alignItems: "center", justifyContent: "center" },
-  favoriteRow: { borderTopWidth: 1, borderTopColor: C.border, marginTop: 6, paddingTop: 8, paddingHorizontal: 7, flexDirection: "row" }, favoriteButton: { flexDirection: "row", alignItems: "center", gap: 5, paddingVertical: 4, paddingHorizontal: 2 }, favoriteButtonText: { color: C.muted, fontSize: 12, fontWeight: "700" }, favoriteButtonTextDisabled: { color: C.lightMuted }, errorText: { color: C.danger, marginTop: 12, fontSize: 12, fontWeight: "700" }, primaryButton: { minHeight: 56, borderRadius: 18, marginTop: 16, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 9, backgroundColor: C.navy, shadowColor: "#1B75BB", shadowOpacity: 0.22, shadowRadius: 10, shadowOffset: { width: 0, height: 5 }, elevation: 3 }, primaryButtonLoading: { opacity: 0.78 }, searchIconTile: { width: 28, height: 28, borderRadius: 11, alignItems: "center", justifyContent: "center", backgroundColor: "#1B75BB", borderWidth: 1, borderColor: "rgba(245,196,0,0.72)" }, primaryButtonText: { color: C.surface, fontSize: 16, fontWeight: "800" },
+  favoriteRow: { borderTopWidth: 1, borderTopColor: C.border, marginTop: 6, paddingTop: 8, paddingHorizontal: 7, flexDirection: "row" }, favoriteButton: { flexDirection: "row", alignItems: "center", gap: 5, paddingVertical: 4, paddingHorizontal: 2 }, favoriteButtonText: { color: C.muted, fontSize: 12, fontWeight: "700" }, nearestButton: { flexDirection: "row", alignItems: "center", gap: 5, paddingVertical: 4, paddingHorizontal: 2, marginLeft: 14 }, nearestFeedbackText: { color: C.teal, fontSize: 11, fontWeight: "700", paddingHorizontal: 9, paddingBottom: 6 }, shareRow: { marginTop: 10, flexDirection: "row" }, shareButton: { flexDirection: "row", alignItems: "center", gap: 5, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 12, backgroundColor: C.surface, borderWidth: 1, borderColor: C.border }, shareButtonText: { color: C.navy, fontSize: 12, fontWeight: "700" }, favoriteButtonTextDisabled: { color: C.lightMuted }, errorText: { color: C.danger, marginTop: 12, fontSize: 12, fontWeight: "700" }, primaryButton: { minHeight: 56, borderRadius: 18, marginTop: 16, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 9, backgroundColor: C.navy, shadowColor: "#1B75BB", shadowOpacity: 0.22, shadowRadius: 10, shadowOffset: { width: 0, height: 5 }, elevation: 3 }, primaryButtonLoading: { opacity: 0.78 }, searchIconTile: { width: 28, height: 28, borderRadius: 11, alignItems: "center", justifyContent: "center", backgroundColor: "#1B75BB", borderWidth: 1, borderColor: "rgba(245,196,0,0.72)" }, primaryButtonText: { color: C.surface, fontSize: 16, fontWeight: "800" },
   searchHint: { marginTop: 14, color: C.muted, fontSize: 11, textAlign: "center" },
-  resultArea: { marginTop: 28 }, routePreferenceGroup: { flexDirection: "row", padding: 3, borderRadius: 16, marginBottom: 15 }, routePreferenceButton: { flex: 1, minHeight: 72, alignItems: "center", justifyContent: "center", paddingHorizontal: 6, borderRadius: 14 }, routePreferencePill: { position: "absolute", top: 3, bottom: 3, left: 3, borderRadius: 14, backgroundColor: "rgba(11,91,149,0.09)", borderWidth: 1, borderColor: "rgba(11,91,149,0.24)" }, routePreferenceLabel: { color: C.muted, fontSize: 13, fontWeight: "800" }, routePreferenceLabelActive: { color: C.navy }, routePreferenceMeta: { color: C.ink, fontSize: 12, fontWeight: "700", marginTop: 2 }, routePreferenceMetaActive: { color: C.navy }, routePreferenceHint: { color: C.muted, fontSize: 9, marginTop: 2 }, routePreferenceHintActive: { color: C.teal }, alternativeGroup: { flexDirection: "row", gap: 8, marginBottom: 12 }, alternativeChip: { flex: 1, minHeight: 40, alignItems: "center", justifyContent: "center", borderRadius: 14, borderWidth: 1, borderColor: C.border, backgroundColor: C.surface }, alternativeChipActive: { borderColor: C.navy, backgroundColor: "rgba(11,91,149,0.08)" }, alternativeChipText: { color: C.muted, fontSize: 12, fontWeight: "700" }, alternativeChipTextActive: { color: C.navy }, resultOverlineRow: { flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 9 }, resultOverline: { color: C.overline, fontSize: 12, fontWeight: "800" }, lastTrainBadge: { backgroundColor: C.danger, borderRadius: 8, paddingHorizontal: 7, paddingVertical: 2 }, lastTrainBadgeText: { color: "#FFFFFF", fontSize: 10, fontWeight: "800" }, laterSection: { marginTop: 16 }, laterTitle: { color: C.overline, fontSize: 12, fontWeight: "800", marginBottom: 2 }, laterRow: { minHeight: 46, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, borderRadius: 14, backgroundColor: C.surface, borderWidth: 1, borderColor: C.border, marginTop: 6 }, laterTime: { color: C.ink, fontSize: 14, fontWeight: "800" }, laterMeta: { flex: 1, color: C.muted, fontSize: 11, fontWeight: "700", textAlign: "right" }, resultHero: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 4 }, resultDeparture: { color: C.ink, fontSize: 29, lineHeight: 33, fontWeight: "800", letterSpacing: -0.7 }, resultArrival: { color: C.ink, fontSize: 29, lineHeight: 33, fontWeight: "800", textAlign: "right", letterSpacing: -0.7 }, resultPlace: { color: C.muted, fontSize: 13, fontWeight: "700", marginTop: 3 }, resultArrowWrap: { alignItems: "center", gap: 1 }, resultDuration: { color: C.navy, fontSize: 13, fontWeight: "800" }, resultTransfer: { color: C.muted, fontSize: 11, fontWeight: "700" }, resultFare: { color: C.navy, fontSize: 12, fontWeight: "800", marginTop: 1 }, resultArrivalWrap: { alignItems: "flex-end" }, routeSteps: { marginTop: 18, gap: 8 }, routeLegSummary: { minHeight: 72, flexDirection: "row", alignItems: "center", gap: 10, padding: 12, borderRadius: 16, backgroundColor: C.surface, borderWidth: 1, borderColor: C.border }, routeLegColor: { width: 4, alignSelf: "stretch", borderRadius: 3 }, routeLegCopy: { flex: 1 }, routeLegHeading: { flexDirection: "row", alignItems: "center", gap: 8 }, linePill: { alignSelf: "flex-start", paddingHorizontal: 8, paddingVertical: 6, borderRadius: 10 }, linePillText: { fontSize: 11, fontWeight: "800" }, routeLegDirection: { flex: 1, color: C.ink, fontSize: 14, fontWeight: "800" }, routeLegMeta: { color: C.muted, fontSize: 11, marginTop: 5 }, routeTransferSummary: { minHeight: 38, flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 12, backgroundColor: C.surface, borderLeftWidth: 1, borderRightWidth: 1, borderColor: C.border }, routeTransferText: { flex: 1, color: C.muted, fontSize: 11, fontWeight: "700" }, walkLegSummary: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: 9, paddingHorizontal: 14, paddingVertical: 10, borderRadius: 15, backgroundColor: "rgba(36,110,141,0.06)", borderWidth: 1, borderColor: "rgba(36,110,141,0.18)", borderStyle: "dashed" }, walkLegText: { flex: 1, color: C.teal, fontSize: 12, fontWeight: "700" }, detailToggle: { minHeight: 48, flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 4, marginTop: 8 }, detailToggleText: { color: C.navy, fontSize: 13, fontWeight: "800" },
+  resultArea: { marginTop: 28 }, routePreferenceGroup: { flexDirection: "row", padding: 3, borderRadius: 16, marginBottom: 15 }, routePreferenceButton: { flex: 1, minHeight: 72, alignItems: "center", justifyContent: "center", paddingHorizontal: 6, borderRadius: 14 }, routePreferencePill: { position: "absolute", top: 3, bottom: 3, left: 3, borderRadius: 14, backgroundColor: "rgba(11,91,149,0.09)", borderWidth: 1, borderColor: "rgba(11,91,149,0.24)" }, routePreferenceLabel: { color: C.muted, fontSize: 13, fontWeight: "800" }, routePreferenceLabelActive: { color: C.navy }, routePreferenceMeta: { color: C.ink, fontSize: 12, fontWeight: "700", marginTop: 2 }, routePreferenceMetaActive: { color: C.navy }, routePreferenceHint: { color: C.muted, fontSize: 9, marginTop: 2 }, routePreferenceHintActive: { color: C.teal }, alternativeGroup: { flexDirection: "row", gap: 8, marginBottom: 12 }, alternativeChip: { flex: 1, minHeight: 40, alignItems: "center", justifyContent: "center", borderRadius: 14, borderWidth: 1, borderColor: C.border, backgroundColor: C.surface }, alternativeChipActive: { borderColor: C.navy, backgroundColor: "rgba(11,91,149,0.08)" }, alternativeChipText: { color: C.muted, fontSize: 12, fontWeight: "700" }, alternativeChipTextActive: { color: C.navy }, resultOverlineRow: { flexDirection: "row", alignItems: "center", gap: 8, marginBottom: 9 }, resultOverline: { color: C.overline, fontSize: 12, fontWeight: "800" }, lastTrainBadge: { backgroundColor: C.danger, borderRadius: 8, paddingHorizontal: 7, paddingVertical: 2 }, lastTrainBadgeText: { color: "#FFFFFF", fontSize: 10, fontWeight: "800" }, firstTrainBadge: { backgroundColor: C.teal, borderRadius: 8, paddingHorizontal: 7, paddingVertical: 2 }, firstTrainBadgeText: { color: "#FFFFFF", fontSize: 10, fontWeight: "800" }, laterSection: { marginTop: 16 }, laterTitle: { color: C.overline, fontSize: 12, fontWeight: "800", marginBottom: 2 }, laterRow: { minHeight: 46, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 12, borderRadius: 14, backgroundColor: C.surface, borderWidth: 1, borderColor: C.border, marginTop: 6 }, laterTime: { color: C.ink, fontSize: 14, fontWeight: "800" }, laterMeta: { flex: 1, color: C.muted, fontSize: 11, fontWeight: "700", textAlign: "right" }, resultHero: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 4 }, resultDeparture: { color: C.ink, fontSize: 29, lineHeight: 33, fontWeight: "800", letterSpacing: -0.7 }, resultArrival: { color: C.ink, fontSize: 29, lineHeight: 33, fontWeight: "800", textAlign: "right", letterSpacing: -0.7 }, resultPlace: { color: C.muted, fontSize: 13, fontWeight: "700", marginTop: 3 }, resultArrowWrap: { alignItems: "center", gap: 1 }, resultDuration: { color: C.navy, fontSize: 13, fontWeight: "800" }, resultTransfer: { color: C.muted, fontSize: 11, fontWeight: "700" }, resultFare: { color: C.navy, fontSize: 12, fontWeight: "800", marginTop: 1 }, resultArrivalWrap: { alignItems: "flex-end" }, routeSteps: { marginTop: 18, gap: 8 }, routeLegSummary: { minHeight: 72, flexDirection: "row", alignItems: "center", gap: 10, padding: 12, borderRadius: 16, backgroundColor: C.surface, borderWidth: 1, borderColor: C.border }, routeLegColor: { width: 4, alignSelf: "stretch", borderRadius: 3 }, routeLegCopy: { flex: 1 }, routeLegHeading: { flexDirection: "row", alignItems: "center", gap: 8 }, linePill: { alignSelf: "flex-start", paddingHorizontal: 8, paddingVertical: 6, borderRadius: 10 }, linePillText: { fontSize: 11, fontWeight: "800" }, routeLegDirection: { flex: 1, color: C.ink, fontSize: 14, fontWeight: "800" }, routeLegMeta: { color: C.muted, fontSize: 11, marginTop: 5 }, routeTransferSummary: { minHeight: 38, flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 12, backgroundColor: C.surface, borderLeftWidth: 1, borderRightWidth: 1, borderColor: C.border }, routeTransferText: { flex: 1, color: C.muted, fontSize: 11, fontWeight: "700" }, walkLegSummary: { minHeight: 44, flexDirection: "row", alignItems: "center", gap: 9, paddingHorizontal: 14, paddingVertical: 10, borderRadius: 15, backgroundColor: "rgba(36,110,141,0.06)", borderWidth: 1, borderColor: "rgba(36,110,141,0.18)", borderStyle: "dashed" }, walkLegText: { flex: 1, color: C.teal, fontSize: 12, fontWeight: "700" }, detailToggle: { minHeight: 48, flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 4, marginTop: 8 }, detailToggleText: { color: C.navy, fontSize: 13, fontWeight: "800" },
   detailList: { borderTopWidth: 1, borderTopColor: C.border, paddingTop: 12 }, detailLeg: { flexDirection: "row", minHeight: 72, gap: 9 }, detailLine: { width: 4, borderRadius: 2 }, detailLineWalk: { backgroundColor: C.lightMuted }, detailTimes: { justifyContent: "space-between", paddingVertical: 1 }, detailTime: { color: C.ink, fontSize: 13, fontWeight: "800" }, detailCopy: { flex: 1, justifyContent: "space-between", paddingBottom: 2 }, detailStation: { color: C.ink, fontSize: 14, fontWeight: "800" }, detailDirection: { color: C.muted, fontSize: 11 }, detailTransfer: { flexDirection: "row", alignItems: "center", gap: 8, marginVertical: 8 }, detailConnector: { width: 4, height: 14, borderRadius: 2, backgroundColor: C.amber }, detailTransferText: { color: C.transferText, fontSize: 11, fontWeight: "700" }, detailFooter: { marginTop: 10, paddingTop: 12, borderTopWidth: 1, borderTopColor: C.border, flexDirection: "row", justifyContent: "space-between" }, detailFooterText: { color: C.muted, fontSize: 11, fontWeight: "700" },
   themeRow: { marginTop: 27, minHeight: 46, flexDirection: "row", alignItems: "center", gap: 8 }, themeSegmented: { flexDirection: "row", padding: 3, gap: 3, borderRadius: 13, backgroundColor: C.surface, borderWidth: 1, borderColor: C.border }, themeSegment: { paddingHorizontal: 10, paddingVertical: 6, borderRadius: 10 }, themeSegmentActive: { backgroundColor: C.navy }, themeSegmentText: { color: C.muted, fontSize: 11, fontWeight: "700" }, themeSegmentTextActive: { color: C.surface }, dataRow: { marginTop: 2, minHeight: 46, flexDirection: "row", alignItems: "center", gap: 8 }, dataRowText: { flex: 1, color: C.muted, fontSize: 12, fontWeight: "700" }, dataDetail: { paddingTop: 3, paddingBottom: 3 }, dataRevisionText: { color: C.navy, fontSize: 10, lineHeight: 15, marginVertical: 8, fontWeight: "700" }, dataPrivacyText: { color: C.muted, fontSize: 10, lineHeight: 15 }, dialogBackdrop: { flex: 1, alignItems: "center", justifyContent: "center", padding: 24, backgroundColor: "rgba(18,27,35,0.28)" }, cacheDialog: { width: "100%", maxWidth: 360, padding: 22, borderRadius: 22, alignItems: "center", backgroundColor: C.surface, borderWidth: 1, borderColor: "rgba(18,117,187,0.16)", shadowColor: "#0B5B95", shadowOpacity: 0.18, shadowRadius: 24, shadowOffset: { width: 0, height: 10 }, elevation: 8 }, cacheDialogIcon: { width: 44, height: 44, borderRadius: 16, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(11,91,149,0.09)" }, cacheDialogTitle: { color: C.ink, fontSize: 18, fontWeight: "800", marginTop: 14 }, cacheDialogText: { color: C.muted, fontSize: 13, lineHeight: 20, textAlign: "center", marginTop: 8 }, cacheDialogHint: { color: C.lightMuted, fontSize: 11, lineHeight: 17, textAlign: "center", marginTop: 5 }, cacheDialogActions: { width: "100%", flexDirection: "row", gap: 9, marginTop: 21 }, cacheDialogCancel: { flex: 1, minHeight: 46, alignItems: "center", justifyContent: "center", borderRadius: 15, backgroundColor: C.surface, borderWidth: 1, borderColor: C.border }, cacheDialogCancelText: { color: C.muted, fontSize: 13, fontWeight: "800" }, cacheDialogConfirm: { flex: 1.35, minHeight: 46, alignItems: "center", justifyContent: "center", borderRadius: 15, backgroundColor: C.navy }, cacheDialogConfirmDisabled: { opacity: 0.7 }, cacheDialogConfirmText: { color: "#FFFFFF", fontSize: 13, fontWeight: "800" },
   sheetScreen: { flex: 1, backgroundColor: C.canvas }, sheetHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", paddingHorizontal: 20, paddingTop: 14, paddingBottom: 17, backgroundColor: C.surface }, sheetOverline: { color: C.teal, fontSize: 11, fontWeight: "800" }, sheetTitle: { color: C.ink, fontSize: 24, fontWeight: "800", marginTop: 3 }, sheetClose: { width: 38, height: 38, borderRadius: 15, alignItems: "center", justifyContent: "center", backgroundColor: C.elevated }, stationKindSegmented: { flexDirection: "row", marginHorizontal: 16, marginBottom: 12, padding: 3, gap: 3, borderRadius: 15, backgroundColor: "rgba(11,91,149,0.07)", borderWidth: 1, borderColor: "rgba(11,91,149,0.16)" }, stationKindSegment: { flex: 1, height: 36, borderRadius: 12, flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 5 }, stationKindPill: { position: "absolute", top: 3, bottom: 3, left: 3, borderRadius: 12, backgroundColor: C.surface, borderWidth: 1, borderColor: "rgba(11,91,149,0.28)" }, stationKindSegmentText: { color: C.muted, fontSize: 12, fontWeight: "700" }, stationKindSegmentTextActive: { color: C.navy }, stationSearch: { margin: 16, minHeight: 50, flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 13, borderRadius: 16, backgroundColor: C.surface, borderWidth: 1, borderColor: C.border }, stationSearchInput: { flex: 1, color: C.ink, fontFamily: "NotoSansJP", fontSize: 15, paddingVertical: 9 }, lineFilterScroll: { height: 42, flexGrow: 0, flexShrink: 0, marginBottom: 8 }, lineFilterContent: { paddingHorizontal: 16, gap: 8 }, lineFilterChip: { minHeight: 32, flexDirection: "row", alignItems: "center", gap: 5, paddingHorizontal: 10, borderRadius: 12, borderWidth: 1, borderColor: C.border, backgroundColor: C.surface }, lineFilterChipActive: { borderColor: C.navy, backgroundColor: "rgba(11,91,149,0.08)" }, lineFilterDot: { width: 7, height: 7, borderRadius: 4 }, lineFilterText: { color: C.muted, fontSize: 11, fontWeight: "700" }, lineFilterTextActive: { color: C.navy }, stationCount: { color: C.muted, marginHorizontal: 20, marginBottom: 7, fontSize: 12 }, stationList: { paddingHorizontal: 16, paddingBottom: 28 }, stationOption: { minHeight: 55, flexDirection: "row", alignItems: "center", gap: 10, paddingHorizontal: 12, backgroundColor: C.surface, borderBottomWidth: 1, borderBottomColor: C.border }, stationOptionDot: { width: 8, height: 8, borderRadius: 4, backgroundColor: C.teal }, stationOptionHighlighted: { backgroundColor: "rgba(11,91,149,0.08)" }, stationOptionCopy: { flex: 1 }, stationOptionText: { color: C.ink, fontSize: 16, fontWeight: "700" }, stationOptionLines: { color: C.muted, fontSize: 11, fontWeight: "600", marginTop: 1 }, emptyStationText: { color: C.muted, textAlign: "center", padding: 30 },

@@ -942,6 +942,58 @@ export async function findDepartureOptions(params: {
   return routes.map((route, index) => ({ route, isLastTrain: index === routes.length - 1 && !probe }));
 }
 
+export type ArrivalOption = {
+  route: TimedRoute;
+  isFirstTrain: boolean;
+};
+
+/**
+ * 到着時刻を指定した検索で、締切までに着く候補を「遅く出られる順」に並べて返す。
+ * 先頭は通常の到着検索の結果そのもの。2件目以降は、締切を前候補の到着時刻-1分へずらしながら
+ * 到着検索を繰り返し、到着が厳密に早くなる候補だけを集めた「もっと早く着く便」。
+ * これ以上早い便が存在しない場合、最後の候補を始発相当として印を付ける。
+ */
+export async function findArrivalOptions(params: {
+  origin: string;
+  destination: string;
+  arrivalByMinutes: number;
+  dayType: ServiceDayType;
+  preference: RoutePreference;
+  count?: number;
+}): Promise<ArrivalOption[]> {
+  if (!params.origin || !params.destination || params.origin === params.destination || !linesByStation.has(params.origin) || !linesByStation.has(params.destination)) {
+    return [];
+  }
+  const timetables = await loadOfflineTimetables();
+  const count = params.count ?? 3;
+  const routes: TimedRoute[] = [];
+  let cursor = params.arrivalByMinutes;
+  while (routes.length < count) {
+    const route = findTimedRouteByArrivalFromTimetables(timetables, {
+      origin: params.origin,
+      destination: params.destination,
+      arrivalByMinutes: cursor,
+      dayType: params.dayType,
+      preference: params.preference,
+    });
+    if (!route) break;
+    const previous = routes[routes.length - 1];
+    // 到着が早まらない候補は重複とみなして打ち切る（無限ループ防止も兼ねる）。
+    if (previous && route.arrivalMinutes >= previous.arrivalMinutes) break;
+    routes.push(route);
+    cursor = route.arrivalMinutes - 1;
+  }
+  if (routes.length === 0) return [];
+  const probe = findTimedRouteByArrivalFromTimetables(timetables, {
+    origin: params.origin,
+    destination: params.destination,
+    arrivalByMinutes: cursor,
+    dayType: params.dayType,
+    preference: params.preference,
+  });
+  return routes.map((route, index) => ({ route, isFirstTrain: index === routes.length - 1 && !probe }));
+}
+
 /** 起動直後にアイドル時間で時刻表本体を先読みし、初回検索時に通信できない場合でも失敗しないようにする。 */
 export function preloadOfflineTimetables(): void {
   void loadOfflineTimetables();
