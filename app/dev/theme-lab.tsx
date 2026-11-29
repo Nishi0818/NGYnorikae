@@ -3,7 +3,9 @@ import { Pressable, ScrollView, StyleSheet, Text, TouchableOpacity, View } from 
 
 import { ScreenContainer } from "@/components/screen-container";
 import { ThemedView } from "@/components/themed-view";
+import { Button } from "@/components/ui/button";
 import { IconSymbol } from "@/components/ui/icon-symbol";
+import { Text as ShadcnText } from "@/components/ui/text";
 import { SchemeColors, type ColorScheme } from "@/constants/theme";
 import { useColors } from "@/hooks/use-colors";
 import { useThemeContext } from "@/lib/theme-provider";
@@ -201,6 +203,55 @@ export default function ThemeLabScreen() {
                 </Text>
               </View>
             </View>
+          </ThemedView>
+
+          <ThemedView className="rounded-2xl border border-border p-4">
+            <Text className="text-lg font-bold text-foreground">
+              shadcn components
+            </Text>
+            <Text className="mt-1 text-sm text-muted">
+              React Native Reusables の Button / Text（テーマ連動の確認用）
+            </Text>
+            <View className="mt-4 flex-row flex-wrap items-center gap-2">
+              <Button
+                onPress={() => {
+                  setPressCount((count) => count + 1);
+                  setLastAction("Pressed shadcn Button (default)");
+                }}
+              >
+                <ShadcnText>Default</ShadcnText>
+              </Button>
+              <Button
+                variant="secondary"
+                onPress={() => {
+                  setPressCount((count) => count + 1);
+                  setLastAction("Pressed shadcn Button (secondary)");
+                }}
+              >
+                <ShadcnText>Secondary</ShadcnText>
+              </Button>
+              <Button
+                variant="outline"
+                onPress={() => {
+                  setPressCount((count) => count + 1);
+                  setLastAction("Pressed shadcn Button (outline)");
+                }}
+              >
+                <ShadcnText>Outline</ShadcnText>
+              </Button>
+              <Button
+                variant="destructive"
+                onPress={() => {
+                  setPressCount((count) => count + 1);
+                  setLastAction("Pressed shadcn Button (destructive)");
+                }}
+              >
+                <ShadcnText>Destructive</ShadcnText>
+              </Button>
+            </View>
+            <ShadcnText variant="muted" className="mt-3">
+              Text variant: muted
+            </ShadcnText>
           </ThemedView>
 
           <ThemedView className="rounded-2xl border border-border p-4">

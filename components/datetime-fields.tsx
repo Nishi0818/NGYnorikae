@@ -11,29 +11,29 @@ type Props = {
 };
 
 const LIGHT = {
-  ink: "#37312B",
-  navy: "#0B5B95",
-  muted: "#6D625A",
-  border: "#ECECEC",
+  ink: "#2E2A24",
+  navy: "#1E5B4A",
+  muted: "#6E6455",
+  border: "#E3DED2",
   surface: "#FFFFFF",
-  chipBg: "rgba(11,91,149,0.06)",
-  chipBorder: "rgba(11,91,149,0.12)",
-  softBg: "rgba(11,91,149,0.07)",
-  softBorder: "rgba(11,91,149,0.16)",
+  chipBg: "rgba(30,91,74,0.06)",
+  chipBorder: "rgba(30,91,74,0.12)",
+  softBg: "rgba(30,91,74,0.07)",
+  softBorder: "rgba(30,91,74,0.16)",
   onNavy: "#FFFFFF",
 };
 
 const DARK: typeof LIGHT = {
-  ink: "#EAE3D7",
-  navy: "#93B9DC",
-  muted: "#ADA294",
-  border: "#545252",
-  surface: "#393838",
-  chipBg: "rgba(147,185,220,0.10)",
-  chipBorder: "rgba(147,185,220,0.22)",
-  softBg: "rgba(147,185,220,0.10)",
-  softBorder: "rgba(147,185,220,0.25)",
-  onNavy: "#17212B",
+  ink: "#F2EFE6",
+  navy: "#7FBFA3",
+  muted: "#B0AEA2",
+  border: "#454A44",
+  surface: "#2A2F2A",
+  chipBg: "rgba(127,191,163,0.10)",
+  chipBorder: "rgba(127,191,163,0.22)",
+  softBg: "rgba(127,191,163,0.10)",
+  softBorder: "rgba(127,191,163,0.25)",
+  onNavy: "#12241B",
 };
 
 function usePalette() {
