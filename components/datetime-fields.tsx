@@ -1,6 +1,6 @@
 import { Ionicons } from "@expo/vector-icons";
 import { useEffect, useRef, useState } from "react";
-import { Animated, Pressable, StyleSheet, Text, View } from "react-native";
+import { Animated, Pressable, ScrollView, StyleSheet, Text, View, type NativeScrollEvent, type NativeSyntheticEvent } from "react-native";
 
 import { useTheme } from "@/lib/theme-context";
 
@@ -12,27 +12,27 @@ type Props = {
 
 const LIGHT = {
   ink: "#2E2A24",
-  navy: "#1E5B4A",
+  navy: "#265347",
   muted: "#6E6455",
   border: "#E3DED2",
   surface: "#FFFFFF",
-  chipBg: "rgba(30,91,74,0.06)",
-  chipBorder: "rgba(30,91,74,0.12)",
-  softBg: "rgba(30,91,74,0.07)",
-  softBorder: "rgba(30,91,74,0.16)",
+  chipBg: "rgba(38,83,71,0.06)",
+  chipBorder: "rgba(38,83,71,0.12)",
+  softBg: "rgba(38,83,71,0.07)",
+  softBorder: "rgba(38,83,71,0.16)",
   onNavy: "#FFFFFF",
 };
 
 const DARK: typeof LIGHT = {
   ink: "#F2EFE6",
-  navy: "#7FBFA3",
+  navy: "#8CBCA7",
   muted: "#B0AEA2",
-  border: "#454A44",
-  surface: "#2A2F2A",
-  chipBg: "rgba(127,191,163,0.10)",
-  chipBorder: "rgba(127,191,163,0.22)",
-  softBg: "rgba(127,191,163,0.10)",
-  softBorder: "rgba(127,191,163,0.25)",
+  border: "#4C504B",
+  surface: "#323632",
+  chipBg: "rgba(140,188,167,0.10)",
+  chipBorder: "rgba(140,188,167,0.22)",
+  softBg: "rgba(140,188,167,0.10)",
+  softBorder: "rgba(140,188,167,0.25)",
   onNavy: "#12241B",
 };
 
@@ -45,7 +45,9 @@ function useFieldStyles() {
 }
 
 const WEEKDAYS = ["日", "月", "火", "水", "木", "金", "土"] as const;
-const MINUTE_STEPS = [0, 5, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55];
+const HOURS = Array.from({ length: 24 }, (_, i) => i);
+const MINUTES = Array.from({ length: 60 }, (_, i) => i);
+const WHEEL_ROW_HEIGHT = 44;
 
 function pad(value: number) {
   return String(value).padStart(2, "0");
@@ -75,7 +77,7 @@ function displayValue(kind: "date" | "time", value: string) {
 
 /**
  * 日付・時刻の選択フィールド。テキスト入力はなく、タップで開くパネルから選ぶ。
- * 時刻は「時」と「分」のチップ、日付はカレンダーから選択する。
+ * 時刻は「時」と「分」のドラム（ホイール）とクイックチップ、日付はカレンダーから選択する。
  */
 export function DateTimeField({ kind, value, onChange }: Props) {
   const styles = useFieldStyles();
@@ -139,33 +141,128 @@ function TimePanel({ value, onChange }: { value: string; onChange: (value: strin
     const total = ((hour * 60 + minute + delta) % 1440 + 1440) % 1440;
     setPart(Math.floor(total / 60), total % 60);
   };
+  const setNow = () => {
+    const now = new Date();
+    setPart(now.getHours(), now.getMinutes());
+  };
   return (
     <View>
-      <Text style={styles.panelLabel}>時</Text>
-      <View style={styles.chipGrid}>
-        {Array.from({ length: 24 }, (_, h) => (
-          <Pressable key={h} style={[styles.chip, h === hour && styles.chipActive]} onPress={() => setPart(h, minute)} accessibilityRole="button" accessibilityState={{ selected: h === hour }}>
-            <Text style={[styles.chipText, h === hour && styles.chipTextActive]}>{h}</Text>
+      <View style={styles.quickRow}>
+        <Pressable style={({ pressed }) => [styles.quickChip, pressed && styles.fieldPressed]} onPress={setNow} accessibilityRole="button">
+          <Text style={styles.quickChipText}>今</Text>
+        </Pressable>
+        {[{ label: "+15分", delta: 15 }, { label: "+30分", delta: 30 }, { label: "+1時間", delta: 60 }].map(({ label, delta }) => (
+          <Pressable key={label} style={({ pressed }) => [styles.quickChip, pressed && styles.fieldPressed]} onPress={() => shiftMinutes(delta)} accessibilityRole="button">
+            <Text style={styles.quickChipText}>{label}</Text>
           </Pressable>
         ))}
       </View>
-      <Text style={styles.panelLabel}>分</Text>
-      <View style={styles.chipGrid}>
-        {MINUTE_STEPS.map((m) => (
-          <Pressable key={m} style={[styles.chip, m === minute && styles.chipActive]} onPress={() => setPart(hour, m)} accessibilityRole="button" accessibilityState={{ selected: m === minute }}>
-            <Text style={[styles.chipText, m === minute && styles.chipTextActive]}>{pad(m)}</Text>
-          </Pressable>
-        ))}
+      <View style={styles.wheelLabelRow}>
+        <Text style={styles.wheelLabel}>時</Text>
+        <View style={styles.wheelColonSpacer} />
+        <Text style={styles.wheelLabel}>分</Text>
       </View>
-      <View style={styles.fineRow}>
-        <Pressable style={({ pressed }) => [styles.fineButton, pressed && styles.fieldPressed]} onPress={() => shiftMinutes(-1)} accessibilityRole="button">
-          <Text style={styles.fineButtonText}>−1分</Text>
-        </Pressable>
-        <Text style={styles.fineValue}>{pad(hour)}:{pad(minute)}</Text>
-        <Pressable style={({ pressed }) => [styles.fineButton, pressed && styles.fieldPressed]} onPress={() => shiftMinutes(1)} accessibilityRole="button">
-          <Text style={styles.fineButtonText}>＋1分</Text>
-        </Pressable>
+      <View style={styles.wheelWrap}>
+        <View style={styles.wheelBand} pointerEvents="none" />
+        <WheelColumn values={HOURS} selectedIndex={hour} onSelect={(index) => setPart(index, minute)} format={(v) => String(v)} accessibilityLabel="時" />
+        <Text style={styles.wheelColon}>:</Text>
+        <WheelColumn values={MINUTES} selectedIndex={minute} onSelect={(index) => setPart(hour, index)} format={(v) => pad(v)} accessibilityLabel="分" />
       </View>
+    </View>
+  );
+}
+
+/**
+ * ドラム式（ホイール）の1列分。スクロール位置がそのまま選択値になり、
+ * 止まった位置へ吸着（スナップ）する。行をタップしても選べる。
+ * クイックチップなど外部から値が変わった場合は、位置を追随させる。
+ */
+function WheelColumn({ values, selectedIndex, onSelect, format, accessibilityLabel }: {
+  values: number[];
+  selectedIndex: number;
+  onSelect: (index: number) => void;
+  format: (value: number) => string;
+  accessibilityLabel: string;
+}) {
+  const styles = useFieldStyles();
+  const scrollRef = useRef<ScrollView | null>(null);
+  const selfIndexRef = useRef(selectedIndex);
+  const snapTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // 初期位置合わせ（contentOffsetだけでは効かない環境向け）
+  useEffect(() => {
+    const frame = requestAnimationFrame(() => {
+      scrollRef.current?.scrollTo({ y: selfIndexRef.current * WHEEL_ROW_HEIGHT, animated: false });
+    });
+    return () => cancelAnimationFrame(frame);
+    // 初回マウント時のみでよい
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // 外部からの値変更にホイール位置を追随させる（自分のスクロール由来の変更では動かさない）
+  useEffect(() => {
+    if (selfIndexRef.current !== selectedIndex) {
+      selfIndexRef.current = selectedIndex;
+      scrollRef.current?.scrollTo({ y: selectedIndex * WHEEL_ROW_HEIGHT, animated: true });
+    }
+  }, [selectedIndex]);
+
+  useEffect(() => () => {
+    if (snapTimerRef.current) clearTimeout(snapTimerRef.current);
+  }, []);
+
+  const handleScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const index = Math.max(0, Math.min(values.length - 1, Math.round(event.nativeEvent.contentOffset.y / WHEEL_ROW_HEIGHT)));
+    if (index !== selfIndexRef.current) {
+      selfIndexRef.current = index;
+      onSelect(index);
+    }
+    // マウスホイール等ではスクロール終了イベントが来ない環境があるため、止まったら吸着させる
+    if (snapTimerRef.current) clearTimeout(snapTimerRef.current);
+    snapTimerRef.current = setTimeout(() => {
+      scrollRef.current?.scrollTo({ y: selfIndexRef.current * WHEEL_ROW_HEIGHT, animated: true });
+    }, 140);
+  };
+
+  const snapToCurrent = () => {
+    scrollRef.current?.scrollTo({ y: selfIndexRef.current * WHEEL_ROW_HEIGHT, animated: true });
+  };
+
+  return (
+    <View style={styles.wheelColumn}>
+      <ScrollView
+        ref={scrollRef}
+        showsVerticalScrollIndicator={false}
+        snapToInterval={WHEEL_ROW_HEIGHT}
+        decelerationRate="fast"
+        scrollEventThrottle={16}
+        contentOffset={{ x: 0, y: selectedIndex * WHEEL_ROW_HEIGHT }}
+        onScroll={handleScroll}
+        onMomentumScrollEnd={snapToCurrent}
+        onScrollEndDrag={snapToCurrent}
+        accessibilityLabel={accessibilityLabel}
+      >
+        <View style={{ height: WHEEL_ROW_HEIGHT * 2 }} />
+        {values.map((v, index) => {
+          const distance = Math.abs(index - selectedIndex);
+          return (
+            <Pressable
+              key={v}
+              style={styles.wheelRow}
+              onPress={() => {
+                selfIndexRef.current = index;
+                onSelect(index);
+                scrollRef.current?.scrollTo({ y: index * WHEEL_ROW_HEIGHT, animated: true });
+              }}
+              accessibilityRole="button"
+              accessibilityState={{ selected: index === selectedIndex }}
+            >
+              <Text style={[styles.wheelText, distance === 1 && styles.wheelTextNear, distance >= 2 && styles.wheelTextFar, index === selectedIndex && styles.wheelTextActive]}>{format(v)}</Text>
+            </Pressable>
+          );
+        })}
+        <View style={{ height: WHEEL_ROW_HEIGHT * 2 }} />
+      </ScrollView>
     </View>
   );
 }
@@ -230,16 +327,21 @@ function createStyles(C: typeof LIGHT) {
     fieldPressed: { opacity: 0.75, transform: [{ scale: 0.98 }] },
     fieldValue: { flex: 1, color: C.ink, fontFamily: "NotoSansJP", fontSize: 15, fontWeight: "700", paddingVertical: 8 },
     panel: { marginTop: 8, padding: 13, borderRadius: 15, backgroundColor: C.surface, borderWidth: 1, borderColor: C.border },
-    panelLabel: { color: C.muted, fontSize: 11, fontWeight: "800", marginTop: 6, marginBottom: 7 },
-    chipGrid: { flexDirection: "row", flexWrap: "wrap", gap: 6 },
-    chip: { width: "15%", minHeight: 34, alignItems: "center", justifyContent: "center", borderRadius: 10, backgroundColor: C.chipBg, borderWidth: 1, borderColor: C.chipBorder },
-    chipActive: { backgroundColor: C.navy, borderColor: C.navy },
-    chipText: { color: C.ink, fontSize: 13, fontWeight: "700" },
-    chipTextActive: { color: C.onNavy },
-    fineRow: { flexDirection: "row", alignItems: "center", gap: 10, marginTop: 12 },
-    fineButton: { paddingHorizontal: 11, paddingVertical: 7, borderRadius: 11, backgroundColor: C.softBg, borderWidth: 1, borderColor: C.softBorder },
-    fineButtonText: { color: C.navy, fontSize: 12, fontWeight: "800" },
-    fineValue: { flex: 1, textAlign: "center", color: C.ink, fontFamily: "NotoSansJP", fontSize: 15, fontWeight: "800" },
+    quickRow: { flexDirection: "row", flexWrap: "wrap", gap: 6, marginBottom: 10 },
+    quickChip: { paddingHorizontal: 13, paddingVertical: 7, borderRadius: 999, backgroundColor: C.chipBg, borderWidth: 1, borderColor: C.chipBorder },
+    quickChipText: { color: C.navy, fontSize: 12, fontWeight: "800" },
+    wheelLabelRow: { flexDirection: "row", justifyContent: "center", marginBottom: 2 },
+    wheelLabel: { width: 92, textAlign: "center", color: C.muted, fontSize: 11, fontWeight: "800" },
+    wheelColonSpacer: { width: 24 },
+    wheelWrap: { position: "relative", flexDirection: "row", justifyContent: "center", alignItems: "center", height: WHEEL_ROW_HEIGHT * 5 },
+    wheelBand: { position: "absolute", left: 0, right: 0, top: WHEEL_ROW_HEIGHT * 2, height: WHEEL_ROW_HEIGHT, borderRadius: 12, backgroundColor: C.softBg, borderWidth: 1, borderColor: C.softBorder },
+    wheelColumn: { width: 92, height: WHEEL_ROW_HEIGHT * 5 },
+    wheelRow: { height: WHEEL_ROW_HEIGHT, alignItems: "center", justifyContent: "center" },
+    wheelText: { color: C.ink, fontFamily: "NotoSansJP", fontSize: 20, fontWeight: "700" },
+    wheelTextNear: { opacity: 0.55 },
+    wheelTextFar: { opacity: 0.28 },
+    wheelTextActive: { color: C.navy, fontSize: 23, fontWeight: "800", opacity: 1 },
+    wheelColon: { width: 24, textAlign: "center", color: C.ink, fontFamily: "NotoSansJP", fontSize: 22, fontWeight: "800" },
     monthHeader: { flexDirection: "row", alignItems: "center", justifyContent: "space-between", marginBottom: 8 },
     monthNav: { width: 30, height: 30, alignItems: "center", justifyContent: "center", borderRadius: 10, backgroundColor: C.softBg },
     monthTitle: { color: C.ink, fontSize: 14, fontWeight: "800" },

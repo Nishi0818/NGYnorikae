@@ -335,7 +335,16 @@ function findNextDeparture(timetables: OfflineTimetables, lineId: LineId, statio
   const schedule = timetables[timetableKey(lineId, station, direction)];
   if (!schedule) return null;
   const times = schedule[dayType] as readonly number[];
-  return times.find((time) => time >= readyAt) ?? null;
+  // 時刻配列は生成時点で昇順であることが保証されている（地下鉄・バス・名鉄の全配列で確認済み）ため、
+  // 線形探索ではなく二分探索で「readyAt以降の最初の発車」を引く。結果は線形探索と同一になる。
+  let lo = 0;
+  let hi = times.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (times[mid] < readyAt) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo < times.length ? times[lo] : null;
 }
 
 /** 指定駅から出ている実在の便(全路線・全方向)の発車時刻を、重複を除いて集める。到着時刻指定の検索で使う。 */
@@ -494,6 +503,8 @@ type SearchState = {
   lineId: LineId | null;
   arrivalMinutes: number;
   legs: RouteLeg[];
+  /** 生成時に一度だけ計算したスコア。比較のたびに legs を走査し直さないために持つ。 */
+  score: SearchScore;
 };
 
 type SearchScore = {
@@ -529,7 +540,7 @@ function mergeConsecutiveSameLineLegs(legs: readonly RouteLeg[]): RouteLeg[] {
   return merged;
 }
 
-function scoreForState(state: SearchState): SearchScore {
+function scoreForState(state: Pick<SearchState, "arrivalMinutes" | "legs">): SearchScore {
   return { arrivalMinutes: state.arrivalMinutes, transferCount: transferCountForLegs(state.legs) };
 }
 
@@ -544,7 +555,21 @@ function compareScores(left: SearchScore, right: SearchScore, preference: RouteP
   return left.arrivalMinutes - right.arrivalMinutes || left.transferCount - right.transferCount;
 }
 
-function possibleAlightStations(line: SubwayLine, station: string, direction: 1 | -1) {
+type AlightOption = { station: string; rideMinutes: number; distanceKm: number };
+
+/** 降車可能駅の列は路線・駅・方向だけで決まり時刻表に依存しないため、探索のたびに計算し直さず使い回す。 */
+const alightOptionsCache = new Map<string, AlightOption[]>();
+
+function possibleAlightStations(line: SubwayLine, station: string, direction: 1 | -1): AlightOption[] {
+  const cacheKey = `${line.id}|${station}|${direction}`;
+  const cached = alightOptionsCache.get(cacheKey);
+  if (cached) return cached;
+  const computed = computeAlightStations(line, station, direction);
+  alightOptionsCache.set(cacheKey, computed);
+  return computed;
+}
+
+function computeAlightStations(line: SubwayLine, station: string, direction: 1 | -1) {
   const startIndex = line.stations.indexOf(station);
   if (startIndex < 0) return [];
   const options: { station: string; rideMinutes: number; distanceKm: number }[] = [];
@@ -586,16 +611,54 @@ function findTimedRouteFromTimetables(timetables: OfflineTimetables, {
     return null;
   }
 
-  const initial: SearchState = { station: origin, lineId: null, arrivalMinutes: departureMinutes, legs: [] };
-  const queue: SearchState[] = [initial];
-  const bestScore = new Map<string, SearchScore>([[stateKey(origin, null), scoreForState(initial)]]);
+  // 優先度付きキュー（二分ヒープ）。毎イテレーションでキュー全体をソートし直す方式だと
+  // バス停まで含む全グラフ探索で割に合わないため、取り出し・追加が O(log n) のヒープに変えた。
+  // 同スコア同士は投入順（seq）で並べ、安定ソートだった従来方式と同じ取り出し順にして
+  // 結果が変わらないようにしている。
+  type HeapEntry = { state: SearchState; seq: number };
+  const heap: HeapEntry[] = [];
+  let nextSeq = 0;
+  const compareEntries = (a: HeapEntry, b: HeapEntry) => compareScores(a.state.score, b.state.score, preference) || a.seq - b.seq;
+  const heapPush = (state: SearchState) => {
+    heap.push({ state, seq: nextSeq++ });
+    let index = heap.length - 1;
+    while (index > 0) {
+      const parent = (index - 1) >> 1;
+      if (compareEntries(heap[index], heap[parent]) >= 0) break;
+      [heap[index], heap[parent]] = [heap[parent], heap[index]];
+      index = parent;
+    }
+  };
+  const heapPop = (): SearchState | undefined => {
+    const top = heap[0];
+    if (!top) return undefined;
+    const last = heap.pop();
+    if (heap.length > 0 && last) {
+      heap[0] = last;
+      let index = 0;
+      for (;;) {
+        const left = index * 2 + 1;
+        const right = left + 1;
+        let smallest = index;
+        if (left < heap.length && compareEntries(heap[left], heap[smallest]) < 0) smallest = left;
+        if (right < heap.length && compareEntries(heap[right], heap[smallest]) < 0) smallest = right;
+        if (smallest === index) break;
+        [heap[index], heap[smallest]] = [heap[smallest], heap[index]];
+        index = smallest;
+      }
+    }
+    return top.state;
+  };
+
+  const initial: SearchState = { station: origin, lineId: null, arrivalMinutes: departureMinutes, legs: [], score: { arrivalMinutes: departureMinutes, transferCount: 0 } };
+  heapPush(initial);
+  const bestScore = new Map<string, SearchScore>([[stateKey(origin, null), initial.score]]);
   let bestResult: SearchState | null = null;
 
-  while (queue.length > 0) {
-    queue.sort((a, b) => compareScores(scoreForState(a), scoreForState(b), preference));
-    const current = queue.shift();
+  while (heap.length > 0) {
+    const current = heapPop();
     if (!current) break;
-    if (bestResult && compareScores(scoreForState(current), scoreForState(bestResult), preference) >= 0) continue;
+    if (bestResult && compareScores(current.score, bestResult.score, preference) >= 0) continue;
     if (current.station === destination && current.legs.length > 0) {
       bestResult = current;
       continue;
@@ -628,12 +691,13 @@ function findTimedRouteFromTimetables(timetables: OfflineTimetables, {
             distanceKm: target.distanceKm,
           };
           const key = stateKey(target.station, candidateLine.id);
-          const nextState: SearchState = { station: target.station, lineId: candidateLine.id, arrivalMinutes: arrival, legs: [...current.legs, leg] };
-          const nextScore = scoreForState(nextState);
+          const nextLegs = [...current.legs, leg];
+          const nextState: SearchState = { station: target.station, lineId: candidateLine.id, arrivalMinutes: arrival, legs: nextLegs, score: scoreForState({ arrivalMinutes: arrival, legs: nextLegs }) };
+          const nextScore = nextState.score;
           const knownScore = bestScore.get(key);
           if (knownScore && compareScores(knownScore, nextScore, preference) <= 0) continue;
           bestScore.set(key, nextScore);
-          queue.push(nextState);
+          heapPush(nextState);
         }
       }
     }
@@ -655,6 +719,59 @@ function findTimedRouteFromTimetables(timetables: OfflineTimetables, {
     distanceKm,
     legs,
   };
+}
+
+/**
+ * 時刻を無視した「駅・路線」グラフ上での乗換回数の下限。到着時刻指定の「乗換少なめ」探索で、
+ * これ以上は改善し得ないという打ち切りの判断に使う。実際にその回数でたどり着けるかは
+ * 時刻表次第だが、この値未満になることは絶対にない。
+ * 0-1 BFS（同じ路線での移動はコスト0、駅での路線変更はコスト1）で求め、駅ペアごとに使い回す。
+ */
+const transferLowerBoundCache = new Map<string, number>();
+
+function minTransferLowerBound(origin: string, destination: string): number {
+  const cacheKey = `${origin}::${destination}`;
+  const cached = transferLowerBoundCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+  const dist = new Map<string, number>();
+  const deque: { station: string; lineId: LineId }[] = [];
+  for (const line of linesByStation.get(origin) ?? []) {
+    dist.set(stateKey(origin, line.id), 0);
+    deque.push({ station: origin, lineId: line.id });
+  }
+  let result = Number.POSITIVE_INFINITY;
+  while (deque.length > 0) {
+    const current = deque.shift();
+    if (!current) break;
+    const currentDist = dist.get(stateKey(current.station, current.lineId)) ?? Number.POSITIVE_INFINITY;
+    if (currentDist >= result) continue;
+    if (current.station === destination) {
+      result = currentDist;
+      continue;
+    }
+    const line = lineById.get(current.lineId);
+    if (line) {
+      for (const nextStation of line.stations) {
+        if (nextStation === current.station) continue;
+        const key = stateKey(nextStation, current.lineId);
+        if ((dist.get(key) ?? Number.POSITIVE_INFINITY) > currentDist) {
+          dist.set(key, currentDist);
+          deque.unshift({ station: nextStation, lineId: current.lineId });
+        }
+      }
+    }
+    for (const nextLine of linesByStation.get(current.station) ?? []) {
+      if (nextLine.id === current.lineId) continue;
+      const key = stateKey(current.station, nextLine.id);
+      if ((dist.get(key) ?? Number.POSITIVE_INFINITY) > currentDist + 1) {
+        dist.set(key, currentDist + 1);
+        deque.push({ station: current.station, lineId: nextLine.id });
+      }
+    }
+  }
+  const bound = Number.isFinite(result) ? result : 0;
+  transferLowerBoundCache.set(cacheKey, bound);
+  return bound;
 }
 
 /**
@@ -687,22 +804,44 @@ function findTimedRouteByArrivalFromTimetables(timetables: OfflineTimetables, {
   }
 
   const candidates = collectDepartureCandidates(timetables, origin, dayType).filter((time) => time <= arrivalByMinutes);
+  if (preference === "fastest") {
+    // 「最短」は候補を二分探索する。出発を早めても最速到着は悪化しない（駅で待てるため、
+    // 前向き探索の最速到着は出発時刻に対して単調）ので、「締切に間に合うかどうか」は
+    // 遅い出発の側から早い出発の側へ単調に切り替わる。間に合う最も遅い出発が答えであり、
+    // 全候補を1つずつ前向き探索し直す必要はない。
+    let lo = 0;
+    let hi = candidates.length - 1;
+    let best: TimedRoute | null = null;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const route = findTimedRouteFromTimetables(timetables, { origin, destination, departureMinutes: candidates[mid], dayType, preference }, excludedTransferStations);
+      if (route && route.arrivalMinutes <= arrivalByMinutes) {
+        best = route;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    return best;
+  }
+  // 「乗換少なめ」は遅い出発から順に調べる必要があるが、乗換回数が下限に達したら
+  // それ以上は改善し得ないため、残りの候補は調べずに打ち切る。
+  const lowerBound = minTransferLowerBound(origin, destination);
   let best: TimedRoute | null = null;
   for (const departureMinutes of candidates) {
     const route = findTimedRouteFromTimetables(timetables, { origin, destination, departureMinutes, dayType, preference }, excludedTransferStations);
     if (!route || route.arrivalMinutes > arrivalByMinutes) continue;
     if (!best) {
       best = route;
-      // 候補は出発時刻の遅い順に並んでいるため、「最短(到着優先)」ではここで見つかった時点で
-      // それ以上遅い出発は存在しない=最適が確定しており、以降を調べても更新され得ない。
-      if (preference !== "fewestTransfers") break;
+      if (best.transferCount <= lowerBound) break;
       continue;
     }
-    const better = preference === "fewestTransfers"
-      ? route.transferCount < best.transferCount
-        || (route.transferCount === best.transferCount && route.actualDepartureMinutes > best.actualDepartureMinutes)
-      : route.actualDepartureMinutes > best.actualDepartureMinutes;
-    if (better) best = route;
+    const better = route.transferCount < best.transferCount
+      || (route.transferCount === best.transferCount && route.actualDepartureMinutes > best.actualDepartureMinutes);
+    if (better) {
+      best = route;
+      if (best.transferCount <= lowerBound) break;
+    }
   }
   return best;
 }
