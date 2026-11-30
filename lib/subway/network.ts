@@ -713,7 +713,7 @@ function findTimedRouteFromTimetables(timetables: OfflineTimetables, {
     requestedDepartureMinutes: departureMinutes,
     actualDepartureMinutes: legs[0].departureMinutes,
     arrivalMinutes: bestResult.arrivalMinutes,
-    totalMinutes: bestResult.arrivalMinutes - departureMinutes,
+    totalMinutes: bestResult.arrivalMinutes - legs[0].departureMinutes,
     transferCount,
     fare: calculateFare(legs),
     distanceKm,
